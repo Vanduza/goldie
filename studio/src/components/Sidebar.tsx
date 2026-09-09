@@ -19,9 +19,10 @@ import {
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 import type { Platform } from "../App";
-import type { StoreManifest } from "../manifest";
+import type { DesignScene, SceneCopy, StoreManifest } from "../manifest";
 import { DesignPanel } from "./DesignPanel";
 import { ExportPanel } from "./ExportPanel";
+import { ScreenshotsPanel } from "./ScreenshotsPanel";
 
 /**
  * The device-type rows, in display order. An entry without a platform renders
@@ -66,6 +67,17 @@ export function Sidebar({
   onTemplate,
   onLayout,
   onScreenOnly,
+  scenes,
+  localeCopy,
+  captures,
+  selectedSceneId,
+  onSelectScene,
+  onAddScreenshots,
+  onReplaceScreenshot,
+  onRemoveScene,
+  onSceneCopy,
+  localOnly,
+  onLocalExport,
 }: {
   manifest: StoreManifest;
   platform: Platform;
@@ -88,6 +100,17 @@ export function Sidebar({
   onTemplate: (v: string) => void;
   onLayout: (v: string) => void;
   onScreenOnly: (v: boolean) => void;
+  scenes: DesignScene[];
+  localeCopy: Record<string, SceneCopy>;
+  captures: Array<{ sceneId: string; url: string }>;
+  selectedSceneId: string | null;
+  onSelectScene: (id: string) => void;
+  onAddScreenshots: (files: File[]) => void;
+  onReplaceScreenshot: (sceneId: string, file: File) => void;
+  onRemoveScene: (sceneId: string) => void;
+  onSceneCopy: (sceneId: string, field: "headline" | "subhead", text: string) => void;
+  localOnly?: boolean;
+  onLocalExport?: () => Promise<void>;
 }) {
   const platformDevices = manifest.devices.filter((d) => d.platform === platform);
   return (
@@ -166,6 +189,18 @@ export function Sidebar({
             ) : null}
           </div>
         ) : null}
+        <ScreenshotsPanel
+          scenes={scenes}
+          locale={locale}
+          copy={localeCopy}
+          captures={captures}
+          selectedId={selectedSceneId}
+          onSelect={onSelectScene}
+          onAdd={onAddScreenshots}
+          onReplace={onReplaceScreenshot}
+          onRemove={onRemoveScene}
+          onCopy={onSceneCopy}
+        />
         <DesignPanel
           design={manifest.design}
           deviceFrame={
@@ -194,6 +229,8 @@ export function Sidebar({
           template={template}
           layout={layout}
           screenOnly={screenOnly}
+          localOnly={localOnly}
+          onLocalExport={onLocalExport}
         />
       </footer>
     </aside>

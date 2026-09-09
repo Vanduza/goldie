@@ -92,6 +92,8 @@ export type Design = {
 
 export type StoreManifest = {
   generatedAt: string;
+  /** True when the studio booted without out/web/store.json. */
+  standalone?: boolean;
   app: {
     name: string;
     subtitle: Record<string, string>;
@@ -119,14 +121,16 @@ export class ManifestError extends Error {
 }
 
 export async function loadManifest(): Promise<StoreManifest> {
-  const res = await fetch("/store.json", { cache: "no-store" });
-  if (!res.ok) {
-    throw new ManifestError(
-      "There is no out/store.json yet. Generate the assets first.",
-      "goldie all",
-    );
+  const { standaloneManifest } = await import("./bundled");
+  const res = await fetch("./store.json", { cache: "no-store" }).catch(() => null);
+  const type = res?.headers.get("content-type") ?? "";
+  if (!res?.ok || !type.includes("json")) return standaloneManifest();
+  let manifest: StoreManifest;
+  try {
+    manifest = await res.json();
+  } catch {
+    return standaloneManifest();
   }
-  const manifest: StoreManifest = await res.json();
   if (!manifest.design?.fonts || !manifest.design.layouts) {
     throw new ManifestError(
       "out/store.json predates browser-side composition. Regenerate it.",
@@ -161,6 +165,8 @@ export type SavedDesign = {
   screenOnly?: boolean;
   /** Layout overrides per screenshot scene id. */
   sceneLayouts?: Record<string, string>;
+  /** Scene ids in strip order; used when the studio creates scenes from uploads. */
+  sceneIds?: string[];
 };
 
 export type SceneCopy = {
@@ -168,22 +174,52 @@ export type SceneCopy = {
   subhead?: Record<string, string>;
 };
 
-export async function loadDesign(): Promise<SavedDesign> {
+const LOCAL_DESIGN = "goldie-studio:design";
+
+function readLocalDesign(): SavedDesign {
   try {
-    const res = await fetch("/api/design", { cache: "no-store" });
-    if (!res.ok) return {};
-    const parsed = await res.json();
+    const raw = localStorage.getItem(LOCAL_DESIGN);
+    const parsed = raw ? JSON.parse(raw) : null;
     return parsed && typeof parsed === "object" ? (parsed as SavedDesign) : {};
   } catch {
-    return {}; // a static build has no API; the config's values stand
+    return {};
   }
 }
 
+function writeLocalDesign(design: SavedDesign): void {
+  try {
+    localStorage.setItem(LOCAL_DESIGN, JSON.stringify(design));
+  } catch {
+    // Quota or private mode; the session still works.
+  }
+}
+
+export async function loadDesign(): Promise<SavedDesign> {
+  try {
+    const res = await fetch("/api/design", { cache: "no-store" });
+    const type = res.headers.get("content-type") ?? "";
+    if (res.ok && type.includes("json")) {
+      const parsed = await res.json();
+      if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
+        return parsed as SavedDesign;
+      }
+    }
+  } catch {
+    // a static build has no API
+  }
+  return readLocalDesign();
+}
+
 export async function saveDesign(design: SavedDesign): Promise<void> {
-  const res = await fetch("/api/design", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(design),
-  });
-  if (!res.ok) throw new Error(`Saving goldie.design.json failed: ${await res.text()}`);
+  writeLocalDesign(design);
+  try {
+    const res = await fetch("/api/design", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(design),
+    });
+    if (res.ok || res.status === 204) return;
+  } catch {
+    return; // localStorage already holds the choices
+  }
 }

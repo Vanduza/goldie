@@ -2,6 +2,7 @@ import { DownloadIcon, Loader2Icon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { CUSTOM_TEMPLATE } from "../App";
+import { describeExportError } from "../lib/exportScreenshots";
 
 /**
  * The one place the goldie CLI runs: Export re-renders the screenshots and
@@ -16,6 +17,8 @@ export function ExportPanel({
   template,
   layout,
   screenOnly,
+  localOnly = false,
+  onLocalExport,
 }: {
   background: string;
   frame: string;
@@ -25,6 +28,9 @@ export function ExportPanel({
   template: string;
   layout: string;
   screenOnly: boolean;
+  /** Skip the goldie CLI and render PNGs in the browser. */
+  localOnly?: boolean;
+  onLocalExport?: () => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
   const [log, setLog] = useState<string | null>(null);
@@ -39,6 +45,17 @@ export function ExportPanel({
     if (busy) return;
     setBusy(true);
     setLog("");
+    if (localOnly && onLocalExport) {
+      try {
+        await onLocalExport();
+        setLog(null);
+      } catch (err) {
+        setLog(describeExportError(err));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     let text = "";
     try {
       const res = await fetch("/api/export", {
@@ -53,7 +70,16 @@ export function ExportPanel({
           screenOnly,
         }),
       });
-      if (!res.ok || !res.body) {
+      const type = res.headers.get("content-type") ?? "";
+      if (!res.ok || !res.body || !type.includes("text/plain")) {
+        const canFallback =
+          onLocalExport &&
+          (!res.ok || res.status === 404 || res.status === 405 || type.includes("text/html"));
+        if (canFallback) {
+          await onLocalExport();
+          setLog(null);
+          return;
+        }
         setLog(`${res.status}: ${await res.text()}`);
         return;
       }
@@ -73,7 +99,17 @@ export function ExportPanel({
         a.click();
       }
     } catch (err) {
-      setLog(`${text}\n${err instanceof Error ? err.message : err}`);
+      if (onLocalExport) {
+        try {
+          await onLocalExport();
+          setLog(null);
+          return;
+        } catch (localErr) {
+          setLog(`${text}\n${describeExportError(localErr)}`);
+          return;
+        }
+      }
+      setLog(`${text}\n${describeExportError(err)}`);
     } finally {
       setBusy(false);
     }

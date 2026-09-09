@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -27,9 +28,10 @@ const PATHS = studioPaths(CONFIG);
  * src/studio-server.ts); that is what the npm package ships.
  */
 export default defineConfig(({ command }) => ({
+  base: "./",
   plugins: [react(), tailwindcss(), goldieApi()],
   resolve: { alias: { "@": SRC_DIR } },
-  publicDir: command === "build" ? false : PATHS.webDir,
+  publicDir: command === "build" ? false : existsSync(PATHS.webDir) ? PATHS.webDir : false,
   server: { port: 4321, open: true, fs: { allow: [GOLDIE_ROOT, PATHS.outDir] } },
 }));
 

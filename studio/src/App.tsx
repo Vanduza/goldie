@@ -1,13 +1,18 @@
-import { CameraIcon, type LucideIcon, SmartphoneIcon, TriangleAlertIcon } from "lucide-react";
+import { type LucideIcon, SmartphoneIcon, TriangleAlertIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { frameSrc } from "./bundled";
 import { EmptyState } from "./components/EmptyState";
+import { UploadDropzone } from "./components/ScreenshotsPanel";
 import { Sidebar } from "./components/Sidebar";
 import { Strip } from "./components/Strip";
+import { deleteSceneCaptures, loadAllCaptures, putCapture } from "./lib/captureStore";
+import { exportScreenshotsInBrowser } from "./lib/exportScreenshots";
+import { MAX_SCREENSHOTS } from "./lib/limits";
 import { useHistory } from "./lib/useHistory";
 import {
   type BundledFont,
   type Design,
-  type DeviceEntry,
+  type DesignScene,
   loadDesign,
   loadManifest,
   ManifestError,
@@ -121,6 +126,7 @@ function Loaded({ manifest, saved }: { manifest: StoreManifest; saved: SavedDesi
   );
   const knownLayout = (key: string | undefined) =>
     key && design.layouts.some((l) => l.key === key) ? key : undefined;
+  const startingScenes = initialScenes(design, saved);
   const { state, set } = useHistory<DesignState>(() => ({
     background: saved.background ?? design.theme.background,
     frame:
@@ -132,11 +138,22 @@ function Loaded({ manifest, saved }: { manifest: StoreManifest; saved: SavedDesi
     layout: knownLayout(saved.layout) ?? design.layout,
     template: initialTemplate(design, saved),
     screenOnly: saved.screenOnly ?? design.screenOnly,
-    sceneLayouts: initialSceneLayouts(design, saved, knownLayout),
-    order: initialOrder(design, saved),
+    sceneLayouts: initialSceneLayouts(startingScenes, saved, knownLayout),
+    order: initialOrder(startingScenes, saved),
+    scenes: startingScenes,
   }));
-  const { background, frame, fontFamily, copy, layout, template, screenOnly, sceneLayouts, order } =
-    state;
+  const {
+    background,
+    frame,
+    fontFamily,
+    copy,
+    layout,
+    template,
+    screenOnly,
+    sceneLayouts,
+    order,
+    scenes,
+  } = state;
   // Each setter names its field so a burst of edits to one control (a drag
   // on the gradient picker) collapses into a single undo step.
   const field =
@@ -172,6 +189,82 @@ function Loaded({ manifest, saved }: { manifest: StoreManifest; saved: SavedDesi
         },
       },
     }));
+  const [selectedSceneId, setSelectedSceneId] = useState<string | null>(
+    () => startingScenes[0]?.id ?? null,
+  );
+  const [uploads, setUploads] = useState<Record<string, Record<string, string>>>({});
+  useEffect(() => {
+    loadAllCaptures().then(setUploads);
+  }, []);
+
+  const captureUrl = (deviceKey: string, sceneId: string) =>
+    uploads[deviceKey]?.[sceneId] ??
+    design.captures[deviceKey]?.screenshots.find((s) => s.sceneId === sceneId)?.url;
+
+  const addScreenshots = async (files: File[]) => {
+    const vacancies = scenes.filter((s) => !captureUrl(device, s.id)).map((s) => s.id);
+    const room = Math.max(0, MAX_SCREENSHOTS - scenes.length);
+    const fill = files.slice(0, vacancies.length);
+    const created = files.slice(vacancies.length, vacancies.length + room);
+    const urls: Record<string, string> = {};
+    const added: DesignScene[] = [];
+    for (let i = 0; i < fill.length; i++) {
+      const id = vacancies[i]!;
+      urls[id] = await putCapture(device, id, fill[i]!);
+    }
+    const known = [...scenes];
+    for (const file of created) {
+      const id = nextSceneId(known);
+      known.push({ id, headline: { [locale]: "" } });
+      added.push({ id, headline: { [locale]: "" } });
+      urls[id] = await putCapture(device, id, file);
+    }
+    if (Object.keys(urls).length === 0) return;
+    setUploads((prev) => ({ ...prev, [device]: { ...prev[device], ...urls } }));
+    if (added.length > 0) {
+      set("scenes", (prev) => {
+        const ids = [
+          ...(prev.order.length > 0 ? prev.order : prev.scenes.map((s) => s.id)),
+          ...added.map((s) => s.id),
+        ];
+        return { ...prev, scenes: [...prev.scenes, ...added], order: ids };
+      });
+    }
+    setSelectedSceneId(added[0]?.id ?? (fill.length > 0 ? vacancies[0]! : selectedSceneId));
+  };
+
+  const replaceScreenshot = async (sceneId: string, file: File) => {
+    const url = await putCapture(device, sceneId, file);
+    setUploads((prev) => ({ ...prev, [device]: { ...prev[device], [sceneId]: url } }));
+    setSelectedSceneId(sceneId);
+  };
+
+  const removeScene = async (sceneId: string) => {
+    await deleteSceneCaptures(sceneId);
+    setUploads((prev) => {
+      const next: Record<string, Record<string, string>> = {};
+      for (const [dev, shots] of Object.entries(prev)) {
+        const rest = { ...shots };
+        delete rest[sceneId];
+        next[dev] = rest;
+      }
+      return next;
+    });
+    set("scenes", (prev) => {
+      const nextCopy = { ...prev.copy };
+      delete nextCopy[sceneId];
+      const nextLayouts = { ...prev.sceneLayouts };
+      delete nextLayouts[sceneId];
+      return {
+        ...prev,
+        scenes: prev.scenes.filter((s) => s.id !== sceneId),
+        copy: nextCopy,
+        sceneLayouts: nextLayouts,
+        order: prev.order.filter((id) => id !== sceneId),
+      };
+    });
+    setSelectedSceneId((id) => (id === sceneId ? null : id));
+  };
 
   useEffect(() => {
     storeView(manifest.app.name, { platform, device, locale, dark });
@@ -199,13 +292,25 @@ function Loaded({ manifest, saved }: { manifest: StoreManifest; saved: SavedDesi
         layout,
         screenOnly,
         sceneLayouts: Object.keys(sceneLayouts).length > 0 ? sceneLayouts : undefined,
+        sceneIds: scenes.map((s) => s.id),
       }).then(
         () => setSaveError(null),
         (e: Error) => setSaveError(e.message),
       );
     }, SAVE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [background, frame, fontFamily, copy, order, template, layout, screenOnly, sceneLayouts]);
+  }, [
+    background,
+    frame,
+    fontFamily,
+    copy,
+    order,
+    template,
+    layout,
+    screenOnly,
+    sceneLayouts,
+    scenes,
+  ]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -229,10 +334,24 @@ function Loaded({ manifest, saved }: { manifest: StoreManifest; saved: SavedDesi
 
   const platformDevices = manifest.devices.filter((d) => d.platform === platform);
   const spec = platformDevices.find((d) => d.key === device) ?? platformDevices[0];
-  const captures = spec ? design.captures[spec.key] : undefined;
+  const uploaded = spec ? (uploads[spec.key] ?? {}) : {};
+  const fromDisk = spec ? design.captures[spec.key] : undefined;
+  const captures = spec
+    ? {
+        screenshots: scenes.map((s) => ({
+          sceneId: s.id,
+          url: uploaded[s.id] ?? fromDisk?.screenshots.find((c) => c.sceneId === s.id)?.url ?? "",
+        })),
+        clips: fromDisk?.clips ?? null,
+      }
+    : undefined;
   const frameUrl = frame
-    ? `frames/${frame}.png`
-    : (design.customFrameUrl ?? `frames/${design.frameVariants[0]}.png`);
+    ? frameSrc(frame)
+    : design.customFrameUrl
+      ? design.customFrameUrl
+      : frameSrc(design.frameVariants[0] ?? "17-pro-blue");
+  const hasUploads = Object.values(uploads).some((m) => Object.keys(m).length > 0);
+  const localOnly = Boolean(manifest.standalone) || hasUploads;
 
   return (
     <div className="flex h-full bg-stage p-3 text-foreground">
@@ -258,14 +377,49 @@ function Loaded({ manifest, saved }: { manifest: StoreManifest; saved: SavedDesi
         onTemplate={setTemplate}
         onLayout={setLayout}
         onScreenOnly={setScreenOnly}
+        scenes={scenes}
+        localeCopy={copy}
+        captures={captures?.screenshots ?? []}
+        selectedSceneId={selectedSceneId}
+        onSelectScene={setSelectedSceneId}
+        onAddScreenshots={(files) => void addScreenshots(files)}
+        onReplaceScreenshot={(id, file) => void replaceScreenshot(id, file)}
+        onRemoveScene={(id) => void removeScene(id)}
+        onSceneCopy={setSceneCopy}
+        localOnly={localOnly}
+        onLocalExport={
+          spec && captures
+            ? () =>
+                exportScreenshotsInBrowser({
+                  design,
+                  scenes,
+                  captures,
+                  spec,
+                  locale,
+                  background,
+                  frameUrl,
+                  fontFamily: previewFontFamily,
+                  copy,
+                  order,
+                  template:
+                    template === CUSTOM_TEMPLATE && Array.isArray(design.template)
+                      ? design.template
+                      : template,
+                  layout,
+                  screenOnly,
+                  sceneLayouts,
+                })
+            : undefined
+        }
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
         <main className="relative grid flex-1 place-items-center overflow-auto p-10">
-          {spec && captures ? (
+          {spec && scenes.length > 0 && captures ? (
             <div className="w-full max-w-[1400px]">
               <Strip
                 design={design}
+                scenes={scenes}
                 captures={captures}
                 spec={spec}
                 locale={locale}
@@ -288,12 +442,9 @@ function Loaded({ manifest, saved }: { manifest: StoreManifest; saved: SavedDesi
               />
             </div>
           ) : spec ? (
-            <EmptyState
-              icon={CameraIcon}
-              title={`No screenshots for the ${deviceLabel(spec)} yet`}
-              body={`Ask your coding agent to capture the ${deviceLabel(spec)}, or run:`}
-              command="goldie capture && goldie manifest"
-            />
+            <div className="w-full max-w-md">
+              <UploadDropzone onFiles={(files) => void addScreenshots(files)} />
+            </div>
           ) : (
             <EmptyState {...ENABLE_PLATFORM[platform]} />
           )}
@@ -319,6 +470,7 @@ type DesignState = {
   sceneLayouts: Record<string, string>;
   /** Screenshot scene ids as arranged by dragging tiles; empty means the config's order. */
   order: string[];
+  scenes: DesignScene[];
 };
 
 function initialTemplate(design: Design, saved: SavedDesign): string {
@@ -330,21 +482,38 @@ function initialTemplate(design: Design, saved: SavedDesign): string {
 }
 
 function initialSceneLayouts(
-  design: Design,
+  scenes: DesignScene[],
   saved: SavedDesign,
   knownLayout: (key: string | undefined) => string | undefined,
 ): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const scene of design.scenes) {
+  for (const scene of scenes) {
     const key = knownLayout(saved.sceneLayouts?.[scene.id]);
     if (key) out[scene.id] = key;
   }
   return out;
 }
 
+function initialScenes(design: Design, saved: SavedDesign): DesignScene[] {
+  const fromManifest = design.scenes;
+  const ids = saved.sceneIds;
+  if (!ids || ids.length === 0) return fromManifest;
+  const byId = new Map(fromManifest.map((s) => [s.id, s]));
+  const listed = ids.map((id) => byId.get(id) ?? { id, headline: {} });
+  const extra = fromManifest.filter((s) => !ids.includes(s.id));
+  return [...listed, ...extra];
+}
+
+function nextSceneId(scenes: DesignScene[]): string {
+  const ids = new Set(scenes.map((s) => s.id));
+  let n = 1;
+  while (ids.has(`shot-${n}`)) n += 1;
+  return `shot-${n}`;
+}
+
 /** Ids no longer in the config are dropped, new ones follow the saved order. */
-function initialOrder(design: Design, saved: SavedDesign): string[] {
-  const ids = design.scenes.map((s) => s.id);
+function initialOrder(scenes: DesignScene[], saved: SavedDesign): string[] {
+  const ids = scenes.map((s) => s.id);
   if (!saved.order) return [];
   const kept = saved.order.filter((id) => ids.includes(id));
   return [...kept, ...ids.filter((id) => !kept.includes(id))];
@@ -386,14 +555,9 @@ function fontFaces(fonts: BundledFont[]): string {
   return fonts
     .flatMap((font) =>
       font.faces.map((face) => {
-        const format = face.url.endsWith(".otf") ? "opentype" : "truetype";
+        const format = /\.otf(\?|$)/i.test(face.url) ? "opentype" : "truetype";
         return `@font-face{font-family:"${font.family}";font-weight:${face.weight};font-style:normal;src:url("${face.url}") format("${format}")}`;
       }),
     )
     .join("\n");
-}
-
-/** iOS devices are sizes ("iPhone 6.9"), so they carry an inch mark, as in the sidebar. */
-function deviceLabel(d: DeviceEntry): string {
-  return d.platform === "ios" ? `${d.label}"` : d.label;
 }

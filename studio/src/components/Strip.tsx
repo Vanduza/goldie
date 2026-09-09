@@ -14,6 +14,8 @@ import {
   SCREEN_SHADOW,
   TYPE,
 } from "../../../src/layouts";
+import { MAX_SCREENSHOTS } from "../lib/limits";
+import { mediaUrl } from "../lib/mediaUrl";
 import type {
   Decoration,
   Design,
@@ -30,8 +32,6 @@ import { Button } from "./ui/button";
 
 /** Tiles shown at once; the App Store product page shows this many before scrolling. */
 const PAGE_SIZE = 5;
-/** Apple's cap on screenshots per device family. */
-const MAX_SCREENSHOTS = 10;
 
 /**
  * Page-turn animation: the incoming page slides in from the side the arrow
@@ -73,6 +73,7 @@ const pageSlide = {
  */
 export function Strip({
   design,
+  scenes: sceneList,
   captures,
   spec: tileSpec,
   locale,
@@ -90,6 +91,7 @@ export function Strip({
   onSceneLayout,
 }: {
   design: Design;
+  scenes: DesignScene[];
   captures: DeviceCaptures;
   spec: DeviceEntry;
   locale: string;
@@ -112,8 +114,8 @@ export function Strip({
   const theme = design.theme;
   const scenes =
     order.length > 0
-      ? [...design.scenes].sort((a, b) => rankOf(order, a.id) - rankOf(order, b.id))
-      : design.scenes;
+      ? [...sceneList].sort((a, b) => rankOf(order, a.id) - rankOf(order, b.id))
+      : sceneList;
   // The same resolution the CLI runs, on the scenes in their displayed order.
   const resolved = resolveScenes(scenes, {
     template: Array.isArray(template)
@@ -157,9 +159,9 @@ export function Strip({
       ? "#5A6A7D"
       : theme.subheadColor;
 
-  const allShots = scenes.flatMap((scene) => {
+  const allShots = scenes.map((scene) => {
     const capture = captures.screenshots.find((s) => s.sceneId === scene.id);
-    return capture ? [{ scene, capture }] : [];
+    return { scene, capture: capture ?? { sceneId: scene.id, url: "" } };
   });
   // Apple's cap counts tiles, so a panorama scene uses two of the ten.
   let used = 0;
@@ -626,11 +628,21 @@ function PagerButton({
   );
 }
 
-/** Container-query units: 1cqw / 1cqh is one percent of a single tile. */
-const cq = (tile: { width: number; height: number }) => ({
-  w: (v: number) => `${(v / tile.width) * 100}cqw`,
-  h: (v: number) => `${(v / tile.height) * 100}cqh`,
-});
+/** Container-query units: 1cqw / 1cqh is one percent of a single tile. Pixel units for export. */
+function measureOf(tile: { width: number; height: number }, measure: "cq" | "px") {
+  if (measure === "px") {
+    return {
+      w: (v: number) => `${v}px`,
+      h: (v: number) => `${v}px`,
+      font: (fracOfWidth: number) => `${fracOfWidth * tile.width}px`,
+    };
+  }
+  return {
+    w: (v: number) => `${(v / tile.width) * 100}cqw`,
+    h: (v: number) => `${(v / tile.height) * 100}cqh`,
+    font: (fracOfWidth: number) => `${fracOfWidth * 100}cqw`,
+  };
+}
 
 function Canvas({
   background,
@@ -659,7 +671,7 @@ function Canvas({
  * headline and subhead are contentEditable and report their text when
  * editing ends (blur, or Enter).
  */
-function ScreenshotScene({
+export function ScreenshotScene({
   spec,
   slice,
   tile,
@@ -679,6 +691,7 @@ function ScreenshotScene({
   decorations,
   locale,
   onEdit,
+  measure = "cq",
 }: {
   spec: (typeof LAYOUTS)[keyof typeof LAYOUTS];
   slice: number;
@@ -700,9 +713,11 @@ function ScreenshotScene({
   decorations: Decoration[];
   locale: string;
   onEdit?: (field: "headline" | "subhead", text: string) => void;
+  /** `px` for a full-size export node; `cq` for the scaled strip. */
+  measure?: "cq" | "px";
 }) {
   const c = compose(spec, tile, theme, { screenOnly, geom });
-  const { w, h } = cq(tile);
+  const { w, h, font } = measureOf(tile, measure);
   // Wider-than-reference tiles compose at a narrower design width; type follows it.
   const typeScale = c.designWidth / tile.width;
   const editable = onEdit ? editableProps : () => ({});
@@ -745,10 +760,10 @@ function ScreenshotScene({
               style={{
                 margin: 0,
                 color: headlineColor,
-                fontSize: `${TYPE.headlineSize * typeScale * 100}cqw`,
+                fontSize: font(TYPE.headlineSize * typeScale),
                 lineHeight: TYPE.headlineLineHeight,
                 fontWeight: TYPE.headlineWeight,
-                letterSpacing: `${TYPE.headlineTracking * typeScale * 100}cqw`,
+                letterSpacing: font(TYPE.headlineTracking * typeScale),
               }}
               {...editable((text) => onEdit?.("headline", text), headline, "Headline")}
             >
@@ -759,10 +774,10 @@ function ScreenshotScene({
                 style={{
                   margin: 0,
                   color: subheadColor,
-                  fontSize: `${TYPE.subheadSize * typeScale * 100}cqw`,
+                  fontSize: font(TYPE.subheadSize * typeScale),
                   lineHeight: TYPE.subheadLineHeight,
                   fontWeight: TYPE.subheadWeight,
-                  minWidth: "30cqw",
+                  minWidth: measure === "px" ? `${0.3 * tile.width}px` : "30cqw",
                 }}
                 {...editable((text) => onEdit?.("subhead", text), subhead ?? "", "Subhead")}
               >
@@ -772,7 +787,13 @@ function ScreenshotScene({
           </div>
         ) : null}
 
-        <Decorations decorations={decorations} tile={tile} locale={locale} color={headlineColor} />
+        <Decorations
+          decorations={decorations}
+          tile={tile}
+          locale={locale}
+          color={headlineColor}
+          measure={measure}
+        />
 
         {c.devices.map((device) => {
           const url = device.capture === "secondary" ? secondCaptureUrl : captureUrl;
@@ -784,6 +805,7 @@ function ScreenshotScene({
               frameUrl={screenOnly ? null : frameUrl}
               captureUrl={url}
               missing={url ? undefined : (secondSceneId ?? "secondScene")}
+              measure={measure}
             />
           );
         })}
@@ -803,6 +825,7 @@ function DeviceView({
   frameUrl,
   captureUrl,
   missing,
+  measure,
 }: {
   device: Composition["devices"][number];
   tile: { width: number; height: number };
@@ -810,8 +833,9 @@ function DeviceView({
   captureUrl: string | undefined;
   /** Scene id to name in the placeholder when the capture is missing. */
   missing: string | undefined;
+  measure: "cq" | "px";
 }) {
-  const { w, h } = cq(tile);
+  const { w, h } = measureOf(tile, measure);
   const { frame, screen } = device;
   // The screen as fractions of the device box, so it rotates with it.
   const pct = (v: number, of: number) => `${(v / of) * 100}%`;
@@ -843,7 +867,7 @@ function DeviceView({
       >
         {captureUrl ? (
           <img
-            src={`/${captureUrl}`}
+            src={mediaUrl(captureUrl)}
             alt=""
             draggable={false}
             style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
@@ -851,7 +875,10 @@ function DeviceView({
         ) : (
           <div
             className="grid h-full w-full place-items-center border-4 border-dashed border-neutral-500 bg-neutral-800 text-center text-neutral-300"
-            style={{ fontSize: "3cqw", padding: "4cqw" }}
+            style={{
+              fontSize: measure === "px" ? `${0.03 * tile.width}px` : "3cqw",
+              padding: measure === "px" ? `${0.04 * tile.width}px` : "4cqw",
+            }}
           >
             no capture for {missing}
           </div>
@@ -859,7 +886,7 @@ function DeviceView({
       </div>
       {frameUrl ? (
         <img
-          src={`/${frameUrl}`}
+          src={mediaUrl(frameUrl)}
           alt=""
           draggable={false}
           style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
@@ -875,13 +902,15 @@ function Decorations({
   tile,
   locale,
   color,
+  measure,
 }: {
   decorations: Decoration[];
   tile: { width: number; height: number };
   locale: string;
   color: string;
+  measure: "cq" | "px";
 }) {
-  const { w, h } = cq(tile);
+  const { w, h, font } = measureOf(tile, measure);
   const inset = Math.min(tile.width, tile.height) * BADGE.inset;
   return (
     <>
@@ -898,7 +927,7 @@ function Decorations({
               borderRadius: "999cqw",
               background: d.background ?? "rgba(255, 255, 255, 0.85)",
               color: d.color ?? color,
-              fontSize: `${BADGE.fontSize * 100}cqw`,
+              fontSize: font(BADGE.fontSize),
               lineHeight: 1.2,
               fontWeight: BADGE.weight,
               whiteSpace: "nowrap",
@@ -910,7 +939,7 @@ function Decorations({
           <img
             // biome-ignore lint/suspicious/noArrayIndexKey: static list from the config
             key={i}
-            src={`/${d.src}`}
+            src={mediaUrl(d.src)}
             alt=""
             draggable={false}
             style={{
@@ -971,7 +1000,7 @@ function PreviewScene({ segments }: { segments: Array<{ url: string; durationSec
     // Remounting on every advance restarts playback even with one clip.
     <video
       key={index}
-      src={`/${segment.url}`}
+      src={mediaUrl(segment.url)}
       autoPlay
       muted
       playsInline
@@ -1038,7 +1067,7 @@ function rankOf(order: string[], id: string): number {
  * Mirror of the CLI's backgroundLuminance: mean relative luminance of the
  * value's six-digit hex colors, or null when it has none.
  */
-function backgroundLuminance(css: string): number | null {
+export function backgroundLuminance(css: string): number | null {
   const hexes = css.match(/#[0-9a-fA-F]{6}/g);
   if (!hexes || hexes.length === 0) return null;
   const luminance = (hex: string) => {
